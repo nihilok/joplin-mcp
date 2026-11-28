@@ -1,6 +1,6 @@
 [package]
 name = "joplin-mcp"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 authors = ["nihilok <nihilok@jarv.dev>"]
 license = "MIT"

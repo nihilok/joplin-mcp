@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use ureq::Agent;
 
-use crate::config::Config;
+use crate::config::{Config, ProfileCandidate};
 use crate::error::{JoplinError, Result};
 
 /// Default fields requested for note summaries.
@@ -169,9 +169,6 @@ impl JoplinClient {
     /// Return the active or configured base URL.
     #[must_use]
     pub fn base_url(&self) -> String {
-        if self.config.token.is_some() {
-            return self.config.base_url.clone();
-        }
         if let Ok(guard) = self.resolved.lock()
             && let Some(ep) = guard.as_ref()
         {
@@ -186,8 +183,14 @@ impl JoplinClient {
         self.config.allow_delete
     }
 
+    fn should_cache_endpoint(&self) -> bool {
+        self.config.token.is_none() || !self.config.has_pinned_endpoint()
+    }
+
     fn resolve_endpoint(&self) -> Result<ResolvedEndpoint> {
-        if let Some(token) = &self.config.token {
+        if let Some(token) = &self.config.token
+            && self.config.has_pinned_endpoint()
+        {
             return Ok(ResolvedEndpoint {
                 label: "configured",
                 base_url: self.config.base_url.clone(),
@@ -201,48 +204,74 @@ impl JoplinClient {
             return Ok(ep.clone());
         }
 
-        let candidates = self.config.discover_profiles();
-        if candidates.is_empty() {
-            return Err(JoplinError::Config(
-                "No JOPLIN_TOKEN set and no local Joplin settings.json found with api.token."
-                    .to_string(),
-            ));
-        }
+        let candidates = if let Some(token) = &self.config.token {
+            vec![self.config.configured_candidate(token.clone())]
+        } else {
+            let discovered = self.config.discover_profiles();
+            if discovered.is_empty() {
+                return Err(JoplinError::Config(
+                    "No JOPLIN_TOKEN set and no local Joplin settings.json found with api.token."
+                        .to_string(),
+                ));
+            }
+            discovered
+        };
 
-        for candidate in &candidates {
-            let probe_url = format_url(
-                &candidate.base_url,
-                "/folders",
-                &[("limit", "1")],
-                Some(&candidate.token),
-            );
-            if let Ok(resp) = self.probe_agent.get(&probe_url).call()
-                && (200..300).contains(&resp.status().as_u16())
-            {
-                let ep = ResolvedEndpoint {
-                    label: candidate.label,
-                    base_url: candidate.base_url.clone(),
-                    token: candidate.token.clone(),
-                };
-                if let Ok(mut guard) = self.resolved.lock() {
-                    *guard = Some(ep.clone());
+        let ep = self.probe_candidates(&candidates)?;
+        if let Ok(mut guard) = self.resolved.lock() {
+            *guard = Some(ep.clone());
+        }
+        Ok(ep)
+    }
+
+    fn probe_candidates(&self, candidates: &[ProfileCandidate]) -> Result<ResolvedEndpoint> {
+        let mut auth_rejections = Vec::new();
+
+        for candidate in candidates {
+            for base_url in &candidate.base_urls {
+                let probe_url = format_url(
+                    base_url,
+                    "/folders",
+                    &[("limit", "1")],
+                    Some(&candidate.token),
+                );
+                if let Ok(resp) = self.probe_agent.get(&probe_url).call() {
+                    let status = resp.status().as_u16();
+                    if (200..300).contains(&status) {
+                        return Ok(ResolvedEndpoint {
+                            label: candidate.label,
+                            base_url: base_url.clone(),
+                            token: candidate.token.clone(),
+                        });
+                    }
+                    if matches!(status, 401 | 403) {
+                        auth_rejections
+                            .push(format!("{} ({base_url} -> HTTP {status})", candidate.label));
+                    }
                 }
-                return Ok(ep);
             }
         }
 
         let checked: Vec<String> = candidates
             .iter()
-            .map(|c| format!("{} ({})", c.label, c.base_url))
+            .map(|c| format!("{} ({})", c.label, c.checked_target))
             .collect();
-        Err(JoplinError::Http(format!(
-            "No running Joplin API found. Checked: {}. Start Joplin Desktop (Web Clipper enabled) or `joplin server start`.",
-            checked.join(", ")
-        )))
+        if auth_rejections.is_empty() {
+            Err(JoplinError::Http(format!(
+                "No running Joplin API found. Checked: {}. Start Joplin Desktop (Web Clipper enabled) or `joplin server start`.",
+                checked.join(", ")
+            )))
+        } else {
+            Err(JoplinError::Http(format!(
+                "No running Joplin API accepted the token. Auth rejected: {}. Checked: {}.",
+                auth_rejections.join(", "),
+                checked.join(", ")
+            )))
+        }
     }
 
     fn clear_cached_endpoint(&self) {
-        if self.config.token.is_none()
+        if self.should_cache_endpoint()
             && let Ok(mut guard) = self.resolved.lock()
         {
             *guard = None;
@@ -306,7 +335,7 @@ impl JoplinClient {
         match op() {
             Ok(v) => Ok(v),
             Err(err)
-                if self.config.token.is_none()
+                if self.should_cache_endpoint()
                     && matches!(
                         err,
                         JoplinError::Http(_)
@@ -710,7 +739,62 @@ fn percent_encode_into(input: &str, out: &mut String) {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
+
     use super::*;
+
+    fn test_client(token: Option<&str>, port_override: Option<u16>) -> JoplinClient {
+        JoplinClient::new(Config {
+            url_override: None,
+            host: "127.0.0.1".to_string(),
+            port_override,
+            base_url: "http://127.0.0.1:41184".to_string(),
+            token: token.map(str::to_string),
+            allow_delete: false,
+            timeout_secs: 5,
+        })
+    }
+
+    fn unused_port() -> u16 {
+        let Ok(listener) = TcpListener::bind("127.0.0.1:0") else {
+            return 0;
+        };
+        listener.local_addr().map_or(0, |addr| addr.port())
+    }
+
+    fn spawn_token_server(
+        expected_token: &'static str,
+        max_requests: usize,
+    ) -> (u16, thread::JoinHandle<()>) {
+        let Ok(listener) = TcpListener::bind("127.0.0.1:0") else {
+            return (0, thread::spawn(|| {}));
+        };
+        let port = listener.local_addr().map_or(0, |addr| addr.port());
+        let handle = thread::spawn(move || {
+            for _ in 0..max_requests {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut buf = [0_u8; 2048];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let needle = format!("token={expected_token}");
+                let (status_line, body) = if req.contains(&needle) {
+                    ("HTTP/1.1 200 OK", r#"{"items":[],"has_more":false}"#)
+                } else {
+                    ("HTTP/1.1 403 Forbidden", r#"{"error":"Invalid token"}"#)
+                };
+                let resp = format!(
+                    "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        (port, handle)
+    }
 
     #[test]
     fn percent_encodes_query_params() {
@@ -718,5 +802,137 @@ mod tests {
         let mut has_query = false;
         push_query_param(&mut out, &mut has_query, "query", "hello world & more");
         assert_eq!(out, "?query=hello%20world%20%26%20more");
+    }
+
+    #[test]
+    fn probe_skips_closed_and_unauthorized_ports() {
+        let closed = unused_port();
+        assert_ne!(closed, 0);
+        let (wrong_server_port, wrong_handle) = spawn_token_server("other-token", 1);
+        let (right_server_port, right_handle) = spawn_token_server("desktop-token", 1);
+
+        let client = test_client(None, None);
+        let candidate = ProfileCandidate {
+            label: "joplin-desktop",
+            base_urls: vec![
+                format!("http://127.0.0.1:{closed}"),
+                format!("http://127.0.0.1:{wrong_server_port}"),
+                format!("http://127.0.0.1:{right_server_port}"),
+            ],
+            checked_target: "http://127.0.0.1:41184..=41194".to_string(),
+            token: "desktop-token".to_string(),
+        };
+
+        let resolved = client.probe_candidates(&[candidate]);
+        let _ = wrong_handle.join();
+        let _ = right_handle.join();
+
+        assert!(resolved.is_ok());
+        if let Ok(ep) = resolved {
+            assert_eq!(ep.label, "joplin-desktop");
+            assert_eq!(ep.base_url, format!("http://127.0.0.1:{right_server_port}"));
+        }
+    }
+
+    #[test]
+    fn probe_prefers_desktop_on_bumped_port_over_cli_on_first_port() {
+        let (cli_port, cli_handle) = spawn_token_server("cli-token", 1);
+        let (desktop_port, desktop_handle) = spawn_token_server("desktop-token", 1);
+
+        let client = test_client(None, None);
+        let desktop = ProfileCandidate {
+            label: "joplin-desktop",
+            base_urls: vec![
+                format!("http://127.0.0.1:{cli_port}"),
+                format!("http://127.0.0.1:{desktop_port}"),
+            ],
+            checked_target: "http://127.0.0.1:41184..=41194".to_string(),
+            token: "desktop-token".to_string(),
+        };
+        let cli = ProfileCandidate {
+            label: "joplin-cli",
+            base_urls: vec![
+                format!("http://127.0.0.1:{cli_port}"),
+                format!("http://127.0.0.1:{desktop_port}"),
+            ],
+            checked_target: "http://127.0.0.1:41184..=41194".to_string(),
+            token: "cli-token".to_string(),
+        };
+
+        let resolved = client.probe_candidates(&[desktop, cli]);
+        let _ = cli_handle.join();
+        let _ = desktop_handle.join();
+
+        assert!(resolved.is_ok());
+        if let Ok(ep) = resolved {
+            assert_eq!(ep.label, "joplin-desktop");
+            assert_eq!(ep.base_url, format!("http://127.0.0.1:{desktop_port}"));
+        }
+    }
+
+    #[test]
+    fn probe_reports_auth_rejection_when_all_probes_fail() {
+        let (server_port, handle) = spawn_token_server("expected-token", 1);
+        let closed = unused_port();
+
+        let client = test_client(Some("wrong-token"), None);
+        let candidate = ProfileCandidate {
+            label: "configured",
+            base_urls: vec![
+                format!("http://127.0.0.1:{server_port}"),
+                format!("http://127.0.0.1:{closed}"),
+            ],
+            checked_target: "http://127.0.0.1:41184..=41194".to_string(),
+            token: "wrong-token".to_string(),
+        };
+
+        let err = client.probe_candidates(&[candidate]);
+        let _ = handle.join();
+
+        assert!(err.is_err());
+        if let Err(e) = err {
+            let msg = e.to_string();
+            assert!(msg.contains("Auth rejected:"));
+            assert!(msg.contains("HTTP 403"));
+            assert!(msg.contains("http://127.0.0.1:41184..=41194"));
+        }
+    }
+
+    #[test]
+    fn probe_reports_concise_range_when_all_ports_closed() {
+        let closed = unused_port();
+        let client = test_client(None, None);
+        let candidate = ProfileCandidate {
+            label: "joplin-desktop",
+            base_urls: vec![format!("http://127.0.0.1:{closed}")],
+            checked_target: "http://127.0.0.1:41184..=41194".to_string(),
+            token: "tok".to_string(),
+        };
+
+        let err = client.probe_candidates(&[candidate]);
+        assert!(err.is_err());
+        if let Err(e) = err {
+            let msg = e.to_string();
+            assert!(msg.contains("No running Joplin API found."));
+            assert!(msg.contains("joplin-desktop (http://127.0.0.1:41184..=41194)"));
+        }
+    }
+
+    #[test]
+    fn base_url_uses_and_clears_cached_endpoint_when_unpinned_with_token() {
+        let client = test_client(Some("tok"), None);
+        assert_eq!(client.base_url(), "http://127.0.0.1:41184");
+
+        if let Ok(mut guard) = client.resolved.lock() {
+            *guard = Some(ResolvedEndpoint {
+                label: "configured",
+                base_url: "http://127.0.0.1:41185".to_string(),
+                token: "tok".to_string(),
+            });
+        }
+        assert_eq!(client.base_url(), "http://127.0.0.1:41185");
+
+        client.clear_cached_endpoint();
+        assert_eq!(client.base_url(), "http://127.0.0.1:41184");
     }
 }

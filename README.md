@@ -28,7 +28,7 @@ cp target/release/joplin-mcp ~/.local/bin/
 
 ### Antigravity CLI (`agy`) / MCP JSON
 
-When `JOPLIN_TOKEN` is omitted, `joplin-mcp` automatically discovers and probes local Joplin profiles in priority order (**Joplin Desktop** first, then **`joplin-cli`**):
+When `JOPLIN_TOKEN` is omitted, `joplin-mcp` automatically discovers and probes local Joplin profiles in priority order (**Joplin Desktop** first, then **`joplin-cli`**). When `--port` / `JOPLIN_PORT` and `--url` / `JOPLIN_URL` are omitted, it probes Web Clipper ports `41184–41194` (starting with `api.port` from `settings.json` if present):
 
 ```json
 {
@@ -64,7 +64,7 @@ Or with an explicit token:
 | `JOPLIN_ALLOW_DELETE` | `--allow-delete` | `false` | Enable `delete_note`, `delete_notebook`, and `delete_tag` |
 | `JOPLIN_URL` | `--url` | — | Full base URL (overrides `--host` and `--port`) |
 | `JOPLIN_HOST` | `--host` | `127.0.0.1` | Joplin Web Clipper host |
-| `JOPLIN_PORT` | `--port` | `41184` | Joplin Web Clipper port |
+| `JOPLIN_PORT` | `--port` | `41184–41194` | Joplin Web Clipper port (auto-probes `41184–41194` when omitted) |
 | `JOPLIN_TIMEOUT` | `--timeout` | `30` | HTTP request timeout in seconds |
 
 ## Tools
